@@ -16,6 +16,7 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 skip = [
     { crate = "block-buffer@0.10", reason = "Transitive duplicate pulled by rpm 0.30.2" },
@@ -44,9 +45,13 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    "NCSA",
     "Unicode-3.0",
     "Zlib",
     "0BSD",
     "Unlicense",
     "bzip2-1.0.6",
 ]
+
+[licenses.private]
+ignore = true

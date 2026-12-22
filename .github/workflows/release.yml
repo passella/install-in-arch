@@ -242,6 +242,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Check fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
+
       - name: Run tests
         run: cargo test --locked
 
@@ -263,6 +266,7 @@ jobs:
           tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${AUDIT_ARCHIVE}" -C "${TMP_DIR}"
           AUDIT_BIN="${TMP_DIR}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
           "${AUDIT_BIN}" audit --file Cargo.lock --deny warnings
+          "${AUDIT_BIN}" audit --file fuzz/Cargo.lock --deny warnings
 
           DENY_ARCHIVE="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${DENY_ARCHIVE}"
@@ -271,6 +275,7 @@ jobs:
           tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${DENY_ARCHIVE}" -C "${TMP_DIR}"
           DENY_BIN="${TMP_DIR}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
           "${DENY_BIN}" --manifest-path Cargo.toml --locked --all-features check
+          "${DENY_BIN}" --manifest-path fuzz/Cargo.toml --config deny.toml --locked check
 
   build:
     name: Build Static Musl (${{ matrix.target }})

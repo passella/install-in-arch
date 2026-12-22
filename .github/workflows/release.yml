@@ -3,9 +3,10 @@ name: Release
 on:
   push:
     branches:
+      - main
       - master
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - 'v*.*.*'
   workflow_dispatch: {}
 
 permissions:
@@ -17,12 +18,18 @@ concurrency:
 
 jobs:
   check:
-    name: Format, Clippy & Tests
+    name: Version Parity, Format, Clippy, Audit & Tests
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
     outputs:
+      version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       pkgver: ${{ steps.meta.outputs.pkgver }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_release: ${{ steps.release_state.outputs.should_release }}
 
     steps:
       - name: Checkout repository
@@ -31,7 +38,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Validate Cargo version and resolve release tag
+      - name: Validate Cargo.toml SemVer and tag parity
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -55,7 +62,13 @@ jobs:
           with open("Cargo.toml", "rb") as fh:
               cargo = tomllib.load(fh)
 
-          version = cargo.get("package", {}).get("version")
+          pkg = cargo.get("package", {})
+          name = pkg.get("name")
+          if name != "install-in-arch":
+              print(f"Error: expected Cargo.toml package.name 'install-in-arch', got '{name}'.", file=sys.stderr)
+              sys.exit(1)
+
+          version = pkg.get("version")
           match = SEMVER_RE.fullmatch(version) if isinstance(version, str) else None
           if match is None:
               print(f"Error: Cargo.toml package.version '{version}' is not valid SemVer 2.0.0.", file=sys.stderr)
@@ -82,16 +95,16 @@ jobs:
                   if ref_name != expected_tag:
                       print(f"Error: tag '{ref_name}' does not match Cargo.toml version '{expected_tag}'.", file=sys.stderr)
                       sys.exit(1)
-              elif ref_type != "branch" or ref_name != "master":
+              elif ref_type != "branch" or ref_name not in ("main", "master"):
                   print(
-                      f"Error: push release requires refs/heads/master or matching SemVer tag (got ref_type='{ref_type}', ref='{ref_name}').",
+                      f"Error: push release requires main/master branch or matching SemVer tag (got ref_type='{ref_type}', ref='{ref_name}').",
                       file=sys.stderr,
                   )
                   sys.exit(1)
           elif event_name == "workflow_dispatch":
-              if ref_type != "branch" or ref_name != "master":
+              if ref_type != "branch" or ref_name not in ("main", "master"):
                   print(
-                      f"Error: workflow_dispatch release requires refs/heads/master (got ref_type='{ref_type}', ref='{ref_name}').",
+                      f"Error: workflow_dispatch release requires main/master branch (got ref_type='{ref_type}', ref='{ref_name}').",
                       file=sys.stderr,
                   )
                   sys.exit(1)
@@ -101,31 +114,121 @@ jobs:
 
           github_output = os.environ["GITHUB_OUTPUT"]
           with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
               fh.write(f"tag={expected_tag}\n")
               fh.write(f"pkgver={pkg_ver}\n")
               fh.write(f"is_prerelease={is_prerelease}\n")
 
-          print(f"Resolved release tag: {expected_tag} (pkgver={pkg_ver}, prerelease={is_prerelease}, event={event_name})")
+          print(f"Resolved release version={version}, tag={expected_tag}, pkgver={pkg_ver}, prerelease={is_prerelease}, event={event_name}")
           PY
 
-      - name: Verify tagged commit is an ancestor of master
+      - name: Verify commit is an ancestor of default branch
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/heads/master...${GITHUB_SHA}" --jq '.status')"
+          STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/heads/${DEFAULT_BRANCH}...${GITHUB_SHA}" --jq '.status')"
           case "${STATUS}" in
             identical|behind)
-              echo "Verified ${GITHUB_SHA} ancestry on master (compare status=${STATUS})."
+              echo "Verified ${GITHUB_SHA} ancestry on ${DEFAULT_BRANCH} (compare status=${STATUS})."
               ;;
             *)
-              echo "Error: tagged commit ${GITHUB_SHA} is not an ancestor of master (compare status=${STATUS})." >&2
+              echo "Error: commit ${GITHUB_SHA} is not an ancestor of ${DEFAULT_BRANCH} (compare status=${STATUS})." >&2
               exit 1
               ;;
           esac
+
+      - name: Check release immutability
+        id: release_state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ENCODED_TAG="$(jq -rn --arg v "${TAG}" '$v|@uri')"
+          TAG_SHA=""
+          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ENCODED_TAG}" 2>&1)"; then
+            OBJ_TYPE="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.type // "") elif .ref == $r then (.object.type // "") else "" end')"
+            OBJ_SHA="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.sha // "") elif .ref == $r then (.object.sha // "") else "" end')"
+            if [ -n "${OBJ_TYPE}" ] && [ -n "${OBJ_SHA}" ]; then
+              DEPTH=0
+              while [ "${OBJ_TYPE}" = "tag" ]; do
+                DEPTH=$((DEPTH + 1))
+                if [ "${DEPTH}" -gt 8 ]; then
+                  echo "Error: annotated tag dereference depth exceeded for '${TAG}'." >&2
+                  exit 1
+                fi
+                TAG_OBJ_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")"
+                OBJ_TYPE="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.type // ""')"
+                OBJ_SHA="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.sha // ""')"
+              done
+              if [ "${OBJ_TYPE}" != "commit" ] || [ -z "${OBJ_SHA}" ]; then
+                echo "Error: remote tag '${TAG}' resolved to unsupported object type '${OBJ_TYPE}'." >&2
+                exit 1
+              fi
+              TAG_SHA="${OBJ_SHA}"
+            fi
+          elif ! printf '%s' "${REF_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query remote ref for tag '${TAG}': ${REF_JSON}" >&2
+            exit 1
+          fi
+
+          RELEASE_EXISTS="false"
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            RELEASE_EXISTS="true"
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query GitHub Release for tag '${TAG}': ${RELEASE_JSON}" >&2
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" != "tag" ]; then
+            if [ -n "${TAG_SHA}" ] || [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Skipping release for '${TAG}': tag (${TAG_SHA:-absent}) or GitHub Release (exists=${RELEASE_EXISTS}) already exists (immutable release policy)."
+              printf 'should_release=false\n' >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
+            if [ -z "${TAG_SHA}" ] || [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' resolved to '${TAG_SHA:-absent}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+            if [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+          fi
+
+          printf 'should_release=true\n' >> "${GITHUB_OUTPUT}"
+
+      - name: Validate shell scripts (bash -n & shellcheck)
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          }
+          for script in install.sh uninstall.sh; do
+            test -f "${script}"
+            bash -n "${script}"
+          done
+          shellcheck install.sh uninstall.sh
 
       - name: Install Rust toolchain
         run: |
@@ -137,20 +240,47 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run tests
         run: cargo test --locked
 
-      - name: Run cargo-deny checks
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          arguments: --locked --all-features
+      - name: Install and run cargo-audit and cargo-deny
+        env:
+          CARGO_AUDIT_VERSION: "0.23.0"
+          CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+          CARGO_DENY_VERSION: "0.22.0"
+          CARGO_DENY_SHA256: "98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/security-audit.XXXXXX")"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          AUDIT_ARCHIVE="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
+          AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/${AUDIT_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${AUDIT_ARCHIVE}" "${AUDIT_URL}"
+          printf '%s  %s/%s\n' "${CARGO_AUDIT_SHA256}" "${TMP_DIR}" "${AUDIT_ARCHIVE}" | sha256sum -c -
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${AUDIT_ARCHIVE}" -C "${TMP_DIR}"
+          AUDIT_BIN="${TMP_DIR}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
+          "${AUDIT_BIN}" audit --file Cargo.lock --deny warnings
+
+          DENY_ARCHIVE="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${DENY_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${DENY_ARCHIVE}" "${DENY_URL}"
+          printf '%s  %s/%s\n' "${CARGO_DENY_SHA256}" "${TMP_DIR}" "${DENY_ARCHIVE}" | sha256sum -c -
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${DENY_ARCHIVE}" -C "${TMP_DIR}"
+          DENY_BIN="${TMP_DIR}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          "${DENY_BIN}" --manifest-path Cargo.toml --locked --all-features check
 
   build:
     name: Build Static Musl (${{ matrix.target }})
     needs: [check]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: true
       matrix:
@@ -173,8 +303,9 @@ jobs:
 
       - name: Install musl toolchain
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install Rust toolchain
         env:
@@ -242,7 +373,10 @@ jobs:
   smoke-archlinux:
     name: Smoke Test Static Musl on Arch Linux
     needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     container: archlinux@sha256:d4594bb2300cba11f41c2f27923eb56f63d9988909c402f9c95517d1e362c899
 
     steps:
@@ -414,7 +548,10 @@ jobs:
   smoke-aarch64:
     name: Smoke Test Static Musl (aarch64)
     needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
 
     steps:
       - name: Download aarch64 musl artifact
@@ -523,7 +660,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [check, build, smoke-archlinux, smoke-aarch64]
-    if: (github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    if: needs.check.outputs.should_release == 'true' && ((github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -646,6 +783,7 @@ jobs:
           (
             cd dist
             sha256sum "PKGBUILD" >> SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
           )
           cat dist/PKGBUILD
           cat dist/SHA256SUMS.txt
@@ -656,20 +794,24 @@ jobs:
           subject-path: dist/*
 
       - name: Generate release notes
+        id: release_notes
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rm -f /tmp/pr.json /tmp/release_notes.md
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" > /tmp/pr.json || true
+          PR_JSON_PATH="$(mktemp "${RUNNER_TEMP:-/tmp}/pr.XXXXXX.json")"
+          trap 'rm -f "${PR_JSON_PATH}"' EXIT
+          NOTES_PATH="$(mktemp "${RUNNER_TEMP:-/tmp}/release-notes.XXXXXX.md")"
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" > "${PR_JSON_PATH}" || true
+          export PR_JSON_PATH NOTES_PATH
 
           python3 - <<'PY'
           import json
           import os
           import subprocess
 
-          pr_json_path = "/tmp/pr.json"
-          notes_path = "/tmp/release_notes.md"
+          pr_json_path = os.environ["PR_JSON_PATH"]
+          notes_path = os.environ["NOTES_PATH"]
           notes = ""
 
           if os.path.exists(pr_json_path) and os.path.getsize(pr_json_path) > 0:
@@ -677,7 +819,7 @@ jobs:
                   with open(pr_json_path, "r", encoding="utf-8") as fh:
                       data = json.load(fh)
                   if isinstance(data, list):
-                      merged = [p for p in data if p.get("merged_at")]
+                      merged = [p for p in data if isinstance(p, dict) and p.get("merged_at")]
                       pr = merged[0] if merged else (data[0] if data else None)
                   elif isinstance(data, dict):
                       pr = data
@@ -701,15 +843,18 @@ jobs:
               fh.write(notes)
           PY
 
+          printf 'notes_file=%s\n' "${NOTES_PATH}" >> "${GITHUB_OUTPUT}"
+
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check.outputs.tag }}
           IS_PRERELEASE: ${{ needs.check.outputs.is_prerelease }}
-          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          RELEASE_NOTES_FILE: ${{ steps.release_notes.outputs.notes_file }}
         run: |
           set -euo pipefail
+          trap 'rm -f "${RELEASE_NOTES_FILE}"' EXIT
           ENCODED_TAG="$(jq -rn --arg v "${TAG}" '$v|@uri')"
           TAG_SHA=""
           if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ENCODED_TAG}" 2>&1)"; then
@@ -750,12 +895,23 @@ jobs:
             echo "Error: remote tag '${TAG}' points to '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
             exit 1
           fi
+          if [ "${REF_TYPE}" != "tag" ] && [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+            exit 1
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to verify absence of GitHub Release '${TAG}': ${RELEASE_JSON}" >&2
+            exit 1
+          fi
 
           RELEASE_ARGS=(
             "${TAG}"
             dist/*
             --title "${TAG}"
-            --notes-file /tmp/release_notes.md
+            --notes-file "${RELEASE_NOTES_FILE}"
             --target "${GITHUB_SHA}"
           )
           if [ "${REF_TYPE}" = "tag" ]; then
@@ -765,10 +921,4 @@ jobs:
             RELEASE_ARGS+=(--prerelease)
           fi
 
-          if gh release view "${TAG}" &>/dev/null; then
-            gh release delete "${TAG}" --yes --cleanup-tag || true
-          fi
-          if [ "${REF_TYPE}" != "tag" ] && [ -n "${TAG_SHA}" ]; then
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ENCODED_TAG}" &>/dev/null || true
-          fi
           gh release create "${RELEASE_ARGS[@]}" 
